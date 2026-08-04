@@ -1,0 +1,75 @@
+name: artifact-attempt-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      overwrite:
+        description: 'upload-artifact overwrite'
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  API: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+
+jobs:
+  job_a:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 'probe1: run artifacts BEFORE upload (attempt ${{ github.run_attempt }})'
+        run: gh api "$API" --jq '.artifacts[] | {id, name, created_at, expired}'
+
+      - name: 'probe2: try download B (only ever produced in attempt 1)'
+        id: dl_b
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: B
+          path: dl-B
+
+      - name: 'probe2 result'
+        run: |
+          echo "download B outcome = ${{ steps.dl_b.outcome }}"
+          cat dl-B/B.txt 2>/dev/null || echo "B NOT AVAILABLE"
+
+      - run: echo "A generated in attempt ${{ github.run_attempt }}" > A.txt
+
+      - name: 'probe3: upload A (same name every attempt)'
+        id: up_a
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: A
+          path: A.txt
+          overwrite: ${{ inputs.overwrite }}
+
+      - name: 'probe3 result'
+        run: echo "upload A outcome = ${{ steps.up_a.outcome }}"
+
+      - name: 'probe4: run artifacts AFTER upload'
+        run: gh api "$API" --jq '.artifacts[] | {id, name, created_at, expired}'
+
+      - name: 'fail on purpose (so "Re-run failed jobs" is available)'
+        if: ${{ fromJSON(github.run_attempt) < 3 }}
+        run: exit 1
+
+  job_b:
+    runs-on: ubuntu-latest
+    if: ${{ fromJSON(github.run_attempt) == 1 }}
+    steps:
+      - run: echo "B generated in attempt ${{ github.run_attempt }}" > B.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: B, path: B.txt }
+
+  job_c:
+    runs-on: ubuntu-latest
+    needs: job_a
+    if: ${{ always() && fromJSON(github.run_attempt) >= 3 }}
+    steps:
+      - run: echo "C generated in attempt ${{ github.run_attempt }}" > C.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: C, path: C.txt }
