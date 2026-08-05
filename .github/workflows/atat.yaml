@@ -38,6 +38,18 @@ jobs:
 
       - run: echo "A generated in attempt ${{ github.run_attempt }}" > A.txt
 
+      - name: 'probe5: download A BEFORE this attempt uploads it'
+        id: dl_a
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: A, path: dl-A }
+
+      - name: 'probe5 result'
+        run: |
+          echo "download A outcome = ${{ steps.dl_a.outcome }}"
+          cat dl-A/A.txt 2>/dev/null || echo "A NOT AVAILABLE"
+
+
       - name: 'probe3: upload A (same name every attempt)'
         id: up_a
         continue-on-error: true
@@ -54,7 +66,7 @@ jobs:
         run: gh api "$API" --jq '.artifacts[] | {id, name, created_at, expired}'
 
       - name: 'fail on purpose (so "Re-run failed jobs" is available)'
-        if: ${{ fromJSON(github.run_attempt) < 3 }}
+        if: ${{ fromJSON(github.run_attempt) < 4 }}
         run: exit 1
 
   job_b:
