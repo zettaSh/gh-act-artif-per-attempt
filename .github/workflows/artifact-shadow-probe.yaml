@@ -1,0 +1,78 @@
+name: artifact-shadow-probe
+
+on: workflow_dispatch
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  job_a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "shared from attempt ${{ github.run_attempt }}" > shared.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared
+          path: shared.txt
+
+      # 从 attempt 2 起，同名 shared 已经有两份（attempt 1 一份、本次一份）
+      - name: 'resolve backend ids + oldest shared id'
+        id: ids                                    # ← 加这行
+        if: ${{ fromJSON(github.run_attempt) >= 2 }}
+        run: |
+          set -euo pipefail
+          scope=$(python3 - <<'PY'
+          import base64, json, os
+          p = os.environ["ACTIONS_RUNTIME_TOKEN"].split(".")[1]
+          p += "=" * (-len(p) % 4)
+          scp = json.loads(base64.urlsafe_b64decode(p))["scp"]
+          print(next(s for s in scp.split() if s.startswith("Actions.Results:")))
+          PY
+          )
+          echo "RUN_BACKEND=$(cut -d: -f2 <<<"$scope")" >> "$GITHUB_ENV"
+          echo "JOB_BACKEND=$(cut -d: -f3 <<<"$scope")" >> "$GITHUB_ENV"
+          old_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '[.artifacts[]|select(.name=="shared")]|sort_by(.id)|.[0].id')
+          echo "OLD_ID=$old_id" >> "$GITHUB_ENV"          # 给 shell 步骤用
+          echo "old_id=$old_id" >> "$GITHUB_OUTPUT"       # 给 with: 用
+
+      - name: 'probe1: raw ListArtifacts by name'
+        if: ${{ fromJSON(github.run_attempt) >= 2 }}
+        run: |
+          curl -sS -X POST "${ACTIONS_RESULTS_URL%/}/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts" \
+            -H "Authorization: Bearer $ACTIONS_RUNTIME_TOKEN" -H "Content-Type: application/json" \
+            -d "{\"workflow_run_backend_id\":\"$RUN_BACKEND\",\"workflow_job_run_backend_id\":\"$JOB_BACKEND\",\"name_filter\":\"shared\"}" | jq .
+
+      - name: 'probe2: raw ListArtifacts by the OLD id'
+        if: ${{ fromJSON(github.run_attempt) >= 2 }}
+        run: |
+          echo "old id = $OLD_ID"
+          curl -sS -X POST "${ACTIONS_RESULTS_URL%/}/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts" \
+            -H "Authorization: Bearer $ACTIONS_RUNTIME_TOKEN" -H "Content-Type: application/json" \
+            -d "{\"workflow_run_backend_id\":\"$RUN_BACKEND\",\"workflow_job_run_backend_id\":\"$JOB_BACKEND\",\"id_filter\":\"$OLD_ID\"}" | jq .
+
+      - name: 'probe3: download-artifact by the OLD id'
+        if: ${{ fromJSON(github.run_attempt) >= 2 }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.ids.outputs.old_id }}   # ← 换成 step output
+          path: dl
+
+
+      - name: 'probe3 result'
+        if: ${{ fromJSON(github.run_attempt) >= 2 }}
+        run: cat dl/shared/shared.txt 2>/dev/null || cat dl/shared.txt 2>/dev/null || echo "NOT DOWNLOADED"
+
+      - name: 'fail on purpose so "Re-run failed jobs" is available'
+        if: ${{ fromJSON(github.run_attempt) < 2 }}
+        run: exit 1
+
+  job_b:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'this job is never re-run, so the rerun is a partial one'
