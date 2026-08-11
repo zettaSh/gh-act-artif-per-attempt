@@ -19,41 +19,41 @@ jobs:
           name: shared
           path: shared.txt
 
-      # 从 attempt 2 起，同名 shared 已经有两份（attempt 1 一份、本次一份）
-      - name: 'resolve backend ids + oldest shared id'
-        id: ids                                    # ← 加这行
+      - name: 'resolve oldest shared id'
+        id: ids
         if: ${{ fromJSON(github.run_attempt) >= 2 }}
         run: |
           set -euo pipefail
-          scope=$(python3 - <<'PY'
-          import base64, json, os
-          p = os.environ["ACTIONS_RUNTIME_TOKEN"].split(".")[1]
-          p += "=" * (-len(p) % 4)
-          scp = json.loads(base64.urlsafe_b64decode(p))["scp"]
-          print(next(s for s in scp.split() if s.startswith("Actions.Results:")))
-          PY
-          )
-          echo "RUN_BACKEND=$(cut -d: -f2 <<<"$scope")" >> "$GITHUB_ENV"
-          echo "JOB_BACKEND=$(cut -d: -f3 <<<"$scope")" >> "$GITHUB_ENV"
           old_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
             --jq '[.artifacts[]|select(.name=="shared")]|sort_by(.id)|.[0].id')
-          echo "OLD_ID=$old_id" >> "$GITHUB_ENV"          # 给 shell 步骤用
-          echo "old_id=$old_id" >> "$GITHUB_OUTPUT"       # 给 with: 用
+          echo "old id = $old_id"
+          echo "old_id=$old_id" >> "$GITHUB_OUTPUT"
 
-      - name: 'probe1: raw ListArtifacts by name'
+      - name: 'probe1+2: raw ListArtifacts'
         if: ${{ fromJSON(github.run_attempt) >= 2 }}
-        run: |
-          curl -sS -X POST "${ACTIONS_RESULTS_URL%/}/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts" \
-            -H "Authorization: Bearer $ACTIONS_RUNTIME_TOKEN" -H "Content-Type: application/json" \
-            -d "{\"workflow_run_backend_id\":\"$RUN_BACKEND\",\"workflow_job_run_backend_id\":\"$JOB_BACKEND\",\"name_filter\":\"shared\"}" | jq .
+        uses: actions/github-script@v7
+        env:
+          OLD_ID: ${{ steps.ids.outputs.old_id }}
+        with:
+          script: |
+            const token = process.env.ACTIONS_RUNTIME_TOKEN
+            const base = process.env.ACTIONS_RESULTS_URL
+            if (!token || !base) { core.setFailed(`token=${!!token} resultsUrl=${base}`); return }
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())
+            const scope = claims.scp.split(' ').find(s => s.startsWith('Actions.Results:'))
+            const [, runBackendId, jobBackendId] = scope.split(':')
+            const call = async (label, body) => {
+              const res = await fetch(`${base.replace(/\/$/, '')}/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts`, {
+                method: 'POST',
+                headers: {authorization: `Bearer ${token}`, 'content-type': 'application/json'},
+                body: JSON.stringify({workflow_run_backend_id: runBackendId, workflow_job_run_backend_id: jobBackendId, ...body}),
+              })
+              core.info(`=== ${label} -> ${res.status}\n${await res.text()}`)
+            }
+            await call('no filter', {})
+            await call('name filter', {name_filter: 'shared'})
+            await call('id filter (old copy)', {id_filter: process.env.OLD_ID})
 
-      - name: 'probe2: raw ListArtifacts by the OLD id'
-        if: ${{ fromJSON(github.run_attempt) >= 2 }}
-        run: |
-          echo "old id = $OLD_ID"
-          curl -sS -X POST "${ACTIONS_RESULTS_URL%/}/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts" \
-            -H "Authorization: Bearer $ACTIONS_RUNTIME_TOKEN" -H "Content-Type: application/json" \
-            -d "{\"workflow_run_backend_id\":\"$RUN_BACKEND\",\"workflow_job_run_backend_id\":\"$JOB_BACKEND\",\"id_filter\":\"$OLD_ID\"}" | jq .
 
       - name: 'probe3: download-artifact by the OLD id'
         if: ${{ fromJSON(github.run_attempt) >= 2 }}
